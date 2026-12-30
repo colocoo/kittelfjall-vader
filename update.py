@@ -5,7 +5,9 @@ Idempotent: first run publishes and saves project id/URL in state.json
 next to this script; later runs update the same project (same URL).
 Only public weather data. No API keys.
 """
+import html as html_lib
 import json
+import re
 import sys
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -51,6 +53,65 @@ def compass(deg):
     dirs = ["N", "NNO", "NO", "ONO", "O", "OSO", "SO", "SSO",
             "S", "SSV", "SV", "VSV", "V", "VNV", "NV", "NNV"]
     return dirs[int((deg % 360) / 22.5 + 0.5) % 16]
+
+
+def icon(name, size=20):
+    paths = {
+        "temp": '<path d="M10 4a2 2 0 0 1 4 0v9.3a4.5 4.5 0 1 1-4 0z"/><circle cx="12" cy="17.5" r="1.6" fill="currentColor" stroke="none"/>',
+        "wind": '<path d="M3 8h9a3 3 0 1 0-3-3"/><path d="M2 12h13a3 3 0 1 1-3 3"/><path d="M3 16h6"/>',
+        "drop": '<path d="M12 3c3.5 4.2 6 7.6 6 10.5a6 6 0 1 1-12 0C6 10.6 8.5 7.2 12 3z"/>',
+        "gauge": '<path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><path d="M2 20h20"/>',
+        "rain": '<path d="M7 15a5 5 0 1 1 .9-9.9A6 6 0 0 1 19.5 7 4 4 0 0 1 18 15z"/><path d="M8 18l-1 2M12.5 18l-1 2M17 18l-1 2"/>',
+        "snow": '<path d="M12 2v20M4 6l16 12M20 6L4 18M12 2l-2 3m2-3 2 3M12 22l-2-3m2 3 2-3"/>',
+        "mountain": '<path d="M3 20L10 6l4 7 2.5-3.5L21 20z"/><path d="M10 6l-1.5 3h3z"/>',
+        "aurora": '<path d="M4 4c4 6 12 2 16 8"/><path d="M4 9c4 6 12 2 16 8" opacity=".55"/><path d="M5 21l3-5 3 4 2-3 6 4z"/>',
+        "camera": '<rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="12" cy="13.5" r="3.5"/><path d="M8 7l1.5-3h5L16 7"/>',
+        "chart": '<path d="M3 20h18"/><path d="M4 16l5-6 4 3 6-8"/>',
+        "warn": '<path d="M12 3L2 21h20z"/><path d="M12 10v5"/><circle cx="12" cy="18" r=".8" fill="currentColor"/>',
+        "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    }
+    return (f'<svg class="ic" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" '
+            f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
+            f'stroke-linejoin="round" aria-hidden="true">{paths[name]}</svg>')
+
+
+AVALANCHE_URL = "https://www.lavinprognoser.se/oversikt-alla-omraden/sodra_lapplandsfjallen/"
+AVALANCHE_LEVELS = {1: ("Liten", "#57a773"), 2: ("Måttlig", "#e8c832"),
+                    3: ("Betydande", "#e07b2a"), 4: ("Stor", "#d63a2f"),
+                    5: ("Mycket stor", "#8e1f1f")}
+
+
+def get_avalanche():
+    """Current danger level for Södra Lapplandsfjällen from lavinprognoser.se.
+
+    The area page embeds its data as window.__model JSON; forecast.risk is the
+    EAWS level 1-5 (0 = not assessed). Returns None on any failure so the page
+    shows 'Ej bedömd' instead of guessing.
+    """
+    try:
+        req = urllib.request.Request(AVALANCHE_URL, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; KittelfjallVader/1.0)"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            body = r.read().decode("utf-8", "ignore")
+        m = re.search(r"window\.__model\s*=\s*(\{.*?\});?\s*</script>", body, re.S)
+        if not m:
+            return None
+        model = json.loads(m.group(1))
+        fc = (model.get("content") or {}).get("forecast") or {}
+        risk = fc.get("risk")
+        if risk not in AVALANCHE_LEVELS:
+            return None
+        problems = []
+        for p in ((fc.get("avalancheProblem") or {}).get("problems") or []):
+            title = (p.get("description") or {}).get("title")
+            if title and title not in problems:
+                problems.append(title)
+        return {"risk": risk, "label": fc.get("riskLabel") or AVALANCHE_LEVELS[risk][0],
+                "valid_from": fc.get("validFrom"), "valid_to": fc.get("validTo"),
+                "heading": fc.get("assessmentHeading"), "problems": problems}
+    except Exception as e:
+        print(f"Avalanche failed: {e}", file=sys.stderr)
+        return None
 
 
 SYMBOLS = {
@@ -192,7 +253,7 @@ def get_stats():
         print(f"Stats failed: {e}", file=sys.stderr)
         return None
 
-def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_incoming=False):
+def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_incoming=False, avalanche=None):
     obs = datetime.fromtimestamp(station["epoch"], tz=timezone.utc).astimezone(TZ)
     obs_str = obs.strftime("%H:%M")
     obs_date = obs.strftime("%-d %b").lower()
@@ -224,12 +285,52 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
         <div><div class="label">Beräknat nu</div><div class="value">ca {calc['calc']:.0f} cm</div></div>
       </div>
       {new24}{note}
-      <p class="muted">Beräknat värde: SMHI-mätningen plus stationens nederbörd sedan dess som fallit som snö, minus lite packning. Uppskattning, inte mätning.</p>"""
-        snow_html = f"""
+      <p class="muted">Beräknat värde: SMHI-mätningen plus stationens nederbörd sedan dess som fallit som snö, minus lite packning. Uppskattning, inte mätning. SMHI station Kittelfjäll D mäter en gång per dygn.</p>"""
+        snow_inner = calc_html
+    else:
+        snow_inner = '<p class="muted">Snödjup saknas just nu.</p>'
+
+    # avalanche danger scale 1-5, coloured blocks, current level highlighted
+    risk = avalanche["risk"] if avalanche else None
+    blocks = ""
+    for lvl in range(1, 6):
+        name, color = AVALANCHE_LEVELS[lvl]
+        active = " active" if lvl == risk else ""
+        blocks += (f'<div class="lvl{active}" style="--c:{color}" title="{lvl} {name}">'
+                   f'<span class="lvlnum">{lvl}</span><span class="lvlname">{name}</span></div>')
+    if avalanche:
+        esc = html_lib.escape
+        prob = (f"<p>Huvudproblem: <strong>{esc(', '.join(avalanche['problems']))}</strong></p>"
+                if avalanche.get("problems") else "")
+        head = f"<p>{esc(avalanche['heading'])}</p>" if avalanche.get("heading") else ""
+        valid = (f'<p class="muted">{icon("clock", 14)} Gäller {esc(avalanche["valid_from"] or "")} '
+                 f'till {esc(avalanche["valid_to"] or "")}.</p>'
+                 if avalanche.get("valid_to") else "")
+        ava_inner = f"""
+      <div class="avahead">
+        <div class="avabadge" style="background:{AVALANCHE_LEVELS[risk][1]}">{risk}</div>
+        <div><div class="avalabel">{esc(avalanche['label'])} lavinfara</div>
+        <div class="muted">Södra Lapplandsfjällen</div></div>
+      </div>
+      <div class="scale">{blocks}</div>
+      {head}{prob}{valid}"""
+    else:
+        ava_inner = f"""
+      <div class="avahead">
+        <div class="avabadge" style="background:#5b7183">–</div>
+        <div><div class="avalabel">Ej bedömd</div>
+        <div class="muted">Södra Lapplandsfjällen</div></div>
+      </div>
+      <div class="scale">{blocks}</div>
+      <p class="muted">Ingen aktuell bedömning kunde hämtas just nu.</p>"""
+    snow_html = f"""
     <section class="card">
-      <h2>Snödjup</h2>
-      {calc_html}
-      <p class="muted">SMHI station Kittelfjäll D mäter en gång per dygn.</p>
+      <h2>{icon("snow")} Snödjup &amp; lavinprognos</h2>
+      {snow_inner}
+      <div class="divider"></div>
+      <h3>{icon("mountain")} Lavinfara</h3>
+      {ava_inner}
+      <p><a href="{AVALANCHE_URL}">Hela lavinprognosen på lavinprognoser.se</a></p>
     </section>"""
 
 
@@ -244,7 +345,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
     warn_html = ""
     if warns:
         items = "".join(f"<p>{w}</p>" for w in warns)
-        warn_html = f'<section class="card" style="background:#5a3413"><h2 style="color:#f5c98a">Vädervarning</h2>{items}</section>'
+        warn_html = f'<section class="card warn"><h2>{icon("warn")} Vädervarning</h2>{items}</section>'
 
     # history charts
     hist = hist or []
@@ -261,7 +362,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
         hist_note = '<p class="muted">Historiken byggs upp från nu, graferna fylls på efter hand. Fullt dygn efter ett dygn, full vecka efter en vecka.</p>'
     hist_html = f"""
     <section class="card">
-      <h2>Historik</h2>
+      <h2>{icon("chart")} Historik</h2>
       {day_minmax}{hist_note}
       <p class="muted">Temperatur senaste dygnet</p>
       {svg_chart(h24, "#7fc4e8", "°")}
@@ -276,14 +377,14 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
         cloud_txt = f", molnighet ca {aurora['cloud']:.0f} % enligt YR" if aurora.get("cloud") is not None else ""
         aurora_html = f"""
     <section class="card">
-      <h2>Norrsken i natt</h2>
+      <h2>{icon("aurora")} Norrsken i natt</h2>
       <p>Chans: <strong>{aurora['chance']}</strong>. Kp-prognos upp till {fmt(aurora['kp'])}{cloud_txt}. Bästa tid runt {aurora['best']}.</p>
       <p class="muted">Bedömning från NOAA Kp-prognos och YR molnighet. Norrsken syns bäst i mörker utan moln.</p>
     </section>"""
     else:
         aurora_html = """
     <section class="card">
-      <h2>Norrsken</h2>
+      <h2>{icon("aurora")} Norrsken</h2>
       <p><a href="https://www.swpc.noaa.gov/products/aurora-30-minute-forecast">Se norrskensprognos hos NOAA</a></p>
     </section>"""
 
@@ -295,7 +396,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
                         f"<td>{fmt(row['precip'])} mm</td></tr>\n")
         yr_html = f"""
     <section class="card">
-      <h2>Prognos från YR</h2>
+      <h2>{icon("rain")} Prognos från YR</h2>
       <p class="muted">Detta är en prognos, inte mätningar.</p>
       <table>
         <tr><th>Tid</th><th>Temp</th><th>Väder</th><th>Vind</th><th>Nederbörd</th></tr>
@@ -313,27 +414,52 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
 <meta http-equiv="refresh" content="600">
 <title>Kittelfjäll väder – Borkalia</title>
 <style>
-  body {{ font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 16px;
-         background: #0e2233; color: #f2f6f9; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0;
+         padding: 18px 14px 28px; color: #eef4f8; min-height: 100vh;
+         background: linear-gradient(180deg, #0a1a29 0%, #0e2a3f 45%, #123650 100%); }}
   main {{ max-width: 560px; margin: 0 auto; }}
-  h1 {{ font-size: 1.4rem; margin: 0 0 2px; }}
-  .sub {{ color: #a9c0cf; margin: 0 0 16px; }}
-  .card {{ background: #17334a; border-radius: 14px; padding: 16px; margin-bottom: 14px; }}
-  .card h2 {{ font-size: 1rem; margin: 0 0 8px; color: #a9c0cf; text-transform: uppercase;
-              letter-spacing: .05em; }}
-  .temp {{ font-size: 5rem; font-weight: 700; line-height: 1; }}
-  .big {{ font-size: 2.4rem; font-weight: 700; }}
-  .muted {{ color: #a9c0cf; font-size: .9rem; }}
-  .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
-  .grid div {{ background: #122b3f; border-radius: 10px; padding: 10px; }}
-  .grid .label {{ color: #a9c0cf; font-size: .8rem; text-transform: uppercase; }}
-  .grid .value {{ font-size: 1.25rem; font-weight: 600; }}
+  h1 {{ font-size: 1.55rem; margin: 0 0 2px; letter-spacing: .01em; }}
+  .sub {{ color: #9db8c9; margin: 0 0 16px; }}
+  .card {{ background: rgba(23,51,74,.82); border: 1px solid rgba(127,196,232,.16);
+           border-radius: 18px; padding: 18px; margin-bottom: 14px;
+           box-shadow: 0 8px 24px rgba(0,0,0,.28); }}
+  .card h2 {{ font-size: .95rem; margin: 0 0 10px; color: #b9d2e2; text-transform: uppercase;
+              letter-spacing: .07em; display: flex; align-items: center; gap: 8px; }}
+  .card h3 {{ font-size: .95rem; margin: 0 0 10px; color: #b9d2e2; text-transform: uppercase;
+              letter-spacing: .07em; display: flex; align-items: center; gap: 8px; }}
+  .ic {{ vertical-align: -3px; flex: none; }}
+  .temp {{ font-size: 5.2rem; font-weight: 750; line-height: 1; letter-spacing: -.02em; }}
+  .muted {{ color: #9db8c9; font-size: .9rem; }}
+  .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }}
+  .grid > div {{ background: rgba(10,28,42,.55); border: 1px solid rgba(127,196,232,.10);
+                 border-radius: 12px; padding: 11px 12px; }}
+  .grid .label {{ color: #9db8c9; font-size: .78rem; text-transform: uppercase;
+                  letter-spacing: .05em; display: flex; align-items: center; gap: 6px; }}
+  .grid .value {{ font-size: 1.3rem; font-weight: 650; margin-top: 3px; }}
+  .divider {{ border-top: 1px solid rgba(127,196,232,.18); margin: 16px 0; }}
+  .avahead {{ display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }}
+  .avabadge {{ width: 58px; height: 58px; border-radius: 14px; flex: none;
+               display: flex; align-items: center; justify-content: center;
+               font-size: 2rem; font-weight: 800; color: #10222f;
+               box-shadow: 0 4px 14px rgba(0,0,0,.35); }}
+  .avalabel {{ font-size: 1.35rem; font-weight: 700; }}
+  .scale {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; }}
+  .lvl {{ border-radius: 10px; padding: 8px 2px 7px; text-align: center;
+          background: var(--c); color: #10222f; opacity: .32; }}
+  .lvl.active {{ opacity: 1; outline: 2px solid #fff; outline-offset: 1px;
+                 box-shadow: 0 4px 14px rgba(0,0,0,.4); }}
+  .lvlnum {{ display: block; font-size: 1.25rem; font-weight: 800; line-height: 1.1; }}
+  .lvlname {{ display: block; font-size: .62rem; font-weight: 650; text-transform: uppercase;
+              letter-spacing: .02em; }}
+  .warn {{ background: rgba(90,52,19,.9); }}
+  .warn h2 {{ color: #f5c98a; }}
   table {{ width: 100%; border-collapse: collapse; font-size: .95rem; }}
-  th, td {{ text-align: left; padding: 6px 4px; border-bottom: 1px solid #24455e; }}
-  th {{ color: #a9c0cf; font-weight: 600; }}
-  a {{ color: #7fc4e8; }}
+  th, td {{ text-align: left; padding: 7px 4px; border-bottom: 1px solid rgba(127,196,232,.14); }}
+  th {{ color: #9db8c9; font-weight: 600; }}
+  a {{ color: #8fd0f2; }}
   ul {{ margin: 0; padding-left: 18px; line-height: 1.9; }}
-  footer {{ color: #a9c0cf; font-size: .85rem; text-align: center; margin: 18px 0 6px; }}
+  footer {{ color: #9db8c9; font-size: .85rem; text-align: center; margin: 18px 0 6px; }}
 </style>
 </head>
 <body>
@@ -346,11 +472,11 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
     <p>Känns som {fmt(station.get('chill'))}°</p>
     <p class="muted">Uppmätt kl. {obs_str} den {obs_date} vid stugan.</p>
     <div class="grid">
-      <div><div class="label">Vind</div><div class="value">{wind_txt}</div></div>
-      <div><div class="label">Luftfuktighet</div><div class="value">{fmt(station.get('hum'),0)} %</div></div>
-      <div><div class="label">Daggpunkt</div><div class="value">{fmt(station.get('dew'))}°</div></div>
-      <div><div class="label">Lufttryck</div><div class="value">{fmt(station.get('bar'),0)} hPa</div></div>
-      <div><div class="label">Nederbörd i dag</div><div class="value">{fmt(station.get('rain'))} mm</div></div>
+      <div><div class="label">{icon("wind",15)} Vind</div><div class="value">{wind_txt}</div></div>
+      <div><div class="label">{icon("drop",15)} Luftfuktighet</div><div class="value">{fmt(station.get('hum'),0)} %</div></div>
+      <div><div class="label">{icon("temp",15)} Daggpunkt</div><div class="value">{fmt(station.get('dew'))}°</div></div>
+      <div><div class="label">{icon("gauge",15)} Lufttryck</div><div class="value">{fmt(station.get('bar'),0)} hPa</div></div>
+      <div><div class="label">{icon("rain",15)} Nederbörd i dag</div><div class="value">{fmt(station.get('rain'))} mm</div></div>
     </div>
   </section>
 {warn_html}
@@ -358,14 +484,9 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
 {hist_html}
 {aurora_html}
 {yr_html}
-  <section class="card">
-    <h2>Lavinprognos</h2>
-    <p>Södra Lapplandsfjällen (Kittelfjäll, Saxnäs, Borgafjäll) bedöms dagligen under säsong.</p>
-    <p><a href="https://www.lavinprognoser.se/">Se aktuell lavinprognos på lavinprognoser.se</a></p>
-  </section>
 
   <section class="card">
-    <h2>Webbkameror</h2>
+    <h2>{icon("camera")} Webbkameror</h2>
     <p class="muted">Livebilder hos kittelfjall.com.</p>
     <ul>
       <li><a href="https://kittelfjall.com/webbkamera/borkan">Borkan</a></li>
@@ -375,14 +496,14 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
   </section>
 
   <section class="card">
-    <h2>Stationen</h2>
+    <h2>{icon("gauge")} Stationen</h2>
     <p><a href="https://app.weathercloud.net/home#8649194576">Se stationen hos WeatherCloud</a></p>
   </section>
 
   <footer>
     Sidan uppdateras automatiskt ungefär var 10:e minut.<br>
     Senast uppdaterad kl. {updated_str}. Stationsvärden från WeatherCloud,
-    snödjup från SMHI, prognos från YR (MET Norway).
+    snödjup från SMHI, prognos från YR (MET Norway), lavinprognos från Naturvårdsverket.
   </footer>
 </main>
 </body>
@@ -454,9 +575,10 @@ def main():
     hist = save_history(load_history(), station)
     aurora = get_aurora(cloud_tonight)
     stats = get_stats()
+    avalanche = get_avalanche()
     now = datetime.now(TZ)
     html = build_html(station, snow, yr, now, hist=hist, aurora=aurora,
-                      stats=stats, snow_incoming=snow_incoming)
+                      stats=stats, snow_incoming=snow_incoming, avalanche=avalanche)
     HTML_OUT.parent.mkdir(parents=True, exist_ok=True)
     HTML_OUT.write_text(html, encoding="utf-8")
     obs = datetime.fromtimestamp(station["epoch"], tz=timezone.utc).astimezone(TZ)
@@ -467,6 +589,7 @@ def main():
         "yr_rows": len(yr) if yr else 0,
         "history_points": len(hist),
         "aurora": aurora,
+        "avalanche": avalanche,
     }, ensure_ascii=False))
 
 

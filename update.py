@@ -34,6 +34,43 @@ YR_URL = ("https://api.met.no/weatherapi/locationforecast/2.0/compact"
           "?lat=65.236&lon=15.464")
 YR_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; KittelfjallVader/1.0; +https://example.org)"}
 
+CAMS = [
+    ("Borkan", "borkan", "https://kittelfjall.com/webbkamera/borkan"),
+    ("Jan Express", "jan-express", "https://kittelfjall.com/webbkamera/jan-express"),
+    ("Hotelliften", "hotelliften", "https://kittelfjall.com/webbkamera/hotelliften"),
+]
+
+
+def fetch_cam_frames():
+    """Grab one JPEG frame from each camera's MJPEG stream.
+
+    Returns {slug: True} for cameras whose frame was saved to _site.
+    """
+    got = {}
+    out_dir = HERE / "_site"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for _name, slug, _page in CAMS:
+        try:
+            req = urllib.request.Request(
+                f"https://sport.kittelfjall.com/{slug}.mjpg",
+                headers={"User-Agent": "Mozilla/5.0"})
+            data = b""
+            with urllib.request.urlopen(req, timeout=15) as r:
+                while b"\xff\xd9" not in data and len(data) < 500000:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            start = data.find(b"\xff\xd8")
+            end = data.find(b"\xff\xd9", start)
+            if start < 0 or end < 0:
+                raise ValueError("no JPEG frame in stream")
+            (out_dir / f"cam-{slug}.jpg").write_bytes(data[start:end + 2])
+            got[slug] = True
+        except Exception as e:
+            print(f"camera {slug} failed: {e}", file=sys.stderr)
+    return got
+
 
 def fetch_json(url, headers=None):
     req = urllib.request.Request(url, headers=headers or {})
@@ -253,7 +290,7 @@ def get_stats():
         print(f"Stats failed: {e}", file=sys.stderr)
         return None
 
-def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_incoming=False, avalanche=None):
+def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_incoming=False, avalanche=None, cams=None):
     obs = datetime.fromtimestamp(station["epoch"], tz=timezone.utc).astimezone(TZ)
     obs_str = obs.strftime("%H:%M")
     obs_date = obs.strftime("%-d %b").lower()
@@ -388,6 +425,26 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
       <p><a href="https://www.swpc.noaa.gov/products/aurora-30-minute-forecast">Se norrskensprognos hos NOAA</a></p>
     </section>"""
 
+    cam_items = ""
+    for name, slug, page in CAMS:
+        if cams and cams.get(slug):
+            cam_items += f"""
+      <figure class="cam">
+        <a href="{page}"><img src="cam-{slug}.jpg" alt="Webbkamera {name}" loading="lazy"></a>
+        <figcaption><a href="{page}">{name}</a></figcaption>
+      </figure>"""
+        else:
+            cam_items += f"""
+      <figure class="cam">
+        <figcaption><a href="{page}">{name}</a></figcaption>
+      </figure>"""
+    cam_html = f"""
+  <section class="card">
+    <h2>{icon("camera")} Webbkameror</h2>
+    <p class="muted">Bilder hämtade kl. {now.strftime("%H:%M")}, uppdateras var 10:e minut. Tryck på en bild för live hos kittelfjall.com.</p>
+    {cam_items}
+  </section>"""
+
     yr_rows = ""
     if yr:
         for row in yr:
@@ -459,6 +516,11 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
   th {{ color: #9db8c9; font-weight: 600; }}
   a {{ color: #8fd0f2; }}
   ul {{ margin: 0; padding-left: 18px; line-height: 1.9; }}
+  .cam {{ margin: 0 0 14px; }}
+  .cam:last-child {{ margin-bottom: 2px; }}
+  .cam img {{ width: 100%; display: block; border-radius: 12px;
+              border: 1px solid rgba(127,196,232,.16); }}
+  .cam figcaption {{ margin-top: 6px; font-weight: 650; }}
   footer {{ color: #9db8c9; font-size: .85rem; text-align: center; margin: 18px 0 6px; }}
 </style>
 </head>
@@ -485,15 +547,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
 {aurora_html}
 {yr_html}
 
-  <section class="card">
-    <h2>{icon("camera")} Webbkameror</h2>
-    <p class="muted">Livebilder hos kittelfjall.com.</p>
-    <ul>
-      <li><a href="https://kittelfjall.com/webbkamera/borkan">Borkan</a></li>
-      <li><a href="https://kittelfjall.com/webbkamera/jan-express">Jan Express</a></li>
-      <li><a href="https://kittelfjall.com/webbkamera/hotelliften">Hotelliften</a></li>
-    </ul>
-  </section>
+{cam_html}
 
   <section class="card">
     <h2>{icon("gauge")} Stationen</h2>
@@ -576,9 +630,11 @@ def main():
     aurora = get_aurora(cloud_tonight)
     stats = get_stats()
     avalanche = get_avalanche()
+    cams = fetch_cam_frames()
     now = datetime.now(TZ)
     html = build_html(station, snow, yr, now, hist=hist, aurora=aurora,
-                      stats=stats, snow_incoming=snow_incoming, avalanche=avalanche)
+                      stats=stats, snow_incoming=snow_incoming, avalanche=avalanche,
+                      cams=cams)
     HTML_OUT.parent.mkdir(parents=True, exist_ok=True)
     HTML_OUT.write_text(html, encoding="utf-8")
     obs = datetime.fromtimestamp(station["epoch"], tz=timezone.utc).astimezone(TZ)

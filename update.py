@@ -468,7 +468,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="600">
+<meta http-equiv="refresh" content="300">
 <title>Kittelfjäll väder – Borkalia</title>
 <style>
   * {{ box-sizing: border-box; }}
@@ -555,7 +555,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
   </section>
 
   <footer>
-    Sidan uppdateras automatiskt ungefär var 10:e minut.<br>
+    Sidan uppdateras automatiskt var 5:e minut.<br>
     Senast uppdaterad kl. {updated_str}. Stationsvärden från WeatherCloud,
     snödjup från SMHI, prognos från YR (MET Norway), lavinprognos från Naturvårdsverket.
   </footer>

@@ -681,6 +681,12 @@ def get_roads():
   <LOGIN authenticationkey="{key}"/>
   <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="2000">
     {filter_xml}
+    <INCLUDE>RoadNumber</INCLUDE>
+    <INCLUDE>LocationText</INCLUDE>
+    <INCLUDE>ConditionText</INCLUDE>
+    <INCLUDE>ConditionInfo</INCLUDE>
+    <INCLUDE>ModifiedTime</INCLUDE>
+    <INCLUDE>Counties</INCLUDE>
   </QUERY>
 </REQUEST>"""
         req = urllib.request.Request(

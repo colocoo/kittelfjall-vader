@@ -679,7 +679,7 @@ def get_roads():
     def ask(filter_xml):
         query = f"""<REQUEST>
   <LOGIN authenticationkey="{key}"/>
-  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="500">
+  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="2000">
     {filter_xml}
   </QUERY>
 </REQUEST>"""
@@ -700,16 +700,11 @@ def get_roads():
         return result.get("RoadCondition", [])
 
     try:
-        rows = ask("""<FILTER><OR>
-        <EQ name="Counties" value="24"/>
-        <EQ name="Counties" value="25"/>
-      </OR></FILTER>""")
-        print(f"RoadCondition rows (filtered): {len(rows)}", file=sys.stderr)
-        if not rows:
-            rows = [r for r in ask("")
-                    if set(r.get("Counties") or []) & {24, 25}]
-            print(f"RoadCondition rows (unfiltered fallback): {len(rows)}",
-                  file=sys.stderr)
+        # Counties is not a queryable attribute; fetch all, filter locally.
+        rows = [r for r in ask("")
+                if set(r.get("Counties") or []) & {24, 25}]
+        print(f"RoadCondition rows (county 24/25): {len(rows)}",
+              file=sys.stderr)
     except Exception as e:
         print(f"RoadCondition failed: {e}", file=sys.stderr)
         return None

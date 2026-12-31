@@ -29,6 +29,8 @@ jobs:
           python-version: "3.12"
       - name: Hämta väderdata och bygg sidan
         run: python3 update.py
+        env:
+          TRAFIKVERKET_API_KEY: ${{ secrets.TRAFIKVERKET_API_KEY }}
       - name: Spara historik i repot
         run: |
           git config user.name "github-actions[bot]"

@@ -676,31 +676,42 @@ def get_roads():
     key = os.environ.get("TRAFIKVERKET_API_KEY")
     if not key:
         return None
-    query = f"""<REQUEST>
+    def ask(filter_xml):
+        query = f"""<REQUEST>
   <LOGIN authenticationkey="{key}"/>
-  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="1000">
-    <FILTER>
-      <OR>
-        <EQ name="Counties" value="24"/>
-        <EQ name="Counties" value="25"/>
-      </OR>
-    </FILTER>
+  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="2000">
+    {filter_xml}
     <INCLUDE>RoadNumber</INCLUDE>
     <INCLUDE>LocationText</INCLUDE>
     <INCLUDE>ConditionText</INCLUDE>
     <INCLUDE>ConditionInfo</INCLUDE>
     <INCLUDE>ModifiedTime</INCLUDE>
+    <INCLUDE>Counties</INCLUDE>
   </QUERY>
 </REQUEST>"""
-    req = urllib.request.Request(
-        "https://api.trafikinfo.trafikverket.se/v2/data.json",
-        data=query.encode("utf-8"),
-        headers={"Content-Type": "text/xml"},
-    )
-    try:
+        req = urllib.request.Request(
+            "https://api.trafikinfo.trafikverket.se/v2/data.json",
+            data=query.encode("utf-8"),
+            headers={"Content-Type": "text/xml"},
+        )
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        rows = data["RESPONSE"]["RESULT"][0].get("RoadCondition", [])
+        result = data["RESPONSE"]["RESULT"][0]
+        if "ERROR" in result:
+            raise RuntimeError(str(result["ERROR"])[:300])
+        return result.get("RoadCondition", [])
+
+    try:
+        rows = ask("""<FILTER><OR>
+        <EQ name="Counties" value="24"/>
+        <EQ name="Counties" value="25"/>
+      </OR></FILTER>""")
+        print(f"RoadCondition rows (filtered): {len(rows)}", file=sys.stderr)
+        if not rows:
+            rows = [r for r in ask("")
+                    if set(r.get("Counties") or []) & {24, 25}]
+            print(f"RoadCondition rows (unfiltered fallback): {len(rows)}",
+                  file=sys.stderr)
     except Exception as e:
         print(f"RoadCondition failed: {e}", file=sys.stderr)
         return None

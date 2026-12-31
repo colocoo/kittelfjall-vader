@@ -673,20 +673,14 @@ def get_roads():
     Needs TRAFIKVERKET_API_KEY in the environment (GitHub secret).
     Returns list of (label, road, [(location, condition, info, updated)]).
     """
-    key = os.environ.get("TRAFIKVERKET_API_KEY")
+    key = (os.environ.get("TRAFIKVERKET_API_KEY") or "").strip()
     if not key:
         return None
     def ask(filter_xml):
         query = f"""<REQUEST>
   <LOGIN authenticationkey="{key}"/>
-  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="2000">
+  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="500">
     {filter_xml}
-    <INCLUDE>RoadNumber</INCLUDE>
-    <INCLUDE>LocationText</INCLUDE>
-    <INCLUDE>ConditionText</INCLUDE>
-    <INCLUDE>ConditionInfo</INCLUDE>
-    <INCLUDE>ModifiedTime</INCLUDE>
-    <INCLUDE>Counties</INCLUDE>
   </QUERY>
 </REQUEST>"""
         req = urllib.request.Request(
@@ -694,8 +688,12 @@ def get_roads():
             data=query.encode("utf-8"),
             headers={"Content-Type": "text/xml"},
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:500]
+            raise RuntimeError(f"HTTP {e.code}: {body}")
         result = data["RESPONSE"]["RESULT"][0]
         if "ERROR" in result:
             raise RuntimeError(str(result["ERROR"])[:300])
@@ -720,7 +718,9 @@ def get_roads():
         hits = []
         seen = set()
         for r in rows:
-            if (r.get("RoadNumber") or "").replace(" ", "") != road:
+            rn = (r.get("RoadNumber") or "").replace(" ", "").upper()
+            rn = rn[3:] if rn.startswith("VÄG") else rn
+            if rn != road:
                 continue
             loc = r.get("LocationText") or ""
             if not any(p in loc for p in places):

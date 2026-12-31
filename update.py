@@ -701,10 +701,16 @@ def get_roads():
 
     try:
         # Counties is not a queryable attribute; fetch all, filter locally.
-        rows = [r for r in ask("")
+        all_rows = ask("")
+        rows = [r for r in all_rows
                 if set(r.get("Counties") or []) & {24, 25}]
-        print(f"RoadCondition rows (county 24/25): {len(rows)}",
-              file=sys.stderr)
+        print(f"RoadCondition rows total={len(all_rows)} "
+              f"county24/25={len(rows)}", file=sys.stderr)
+        for r in rows:
+            rn = str(r.get("RoadNumber") or "")
+            if any(x in rn for x in ("94", "45", "12", "356", "1067", "1088")):
+                print(f"  sample rn={rn!r} loc={r.get('LocationText')!r} "
+                      f"cond={r.get('ConditionText')!r}", file=sys.stderr)
     except Exception as e:
         print(f"RoadCondition failed: {e}", file=sys.stderr)
         return None

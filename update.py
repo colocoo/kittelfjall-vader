@@ -7,6 +7,7 @@ Only public weather data. No API keys.
 """
 import html as html_lib
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -290,7 +291,7 @@ def get_stats():
         print(f"Stats failed: {e}", file=sys.stderr)
         return None
 
-def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_incoming=False, avalanche=None, cams=None):
+def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_incoming=False, avalanche=None, cams=None, roads=None):
     obs = datetime.fromtimestamp(station["epoch"], tz=timezone.utc).astimezone(TZ)
     obs_str = obs.strftime("%H:%M")
     obs_date = obs.strftime("%-d %b").lower()
@@ -370,6 +371,37 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
       <p><a href="{AVALANCHE_URL}">Hela lavinprognosen på lavinprognoser.se</a></p>
     </section>"""
 
+
+    # road conditions on the way here
+    road_html = ""
+    if roads:
+        esc = html_lib.escape
+        items = ""
+        for label, road, hits in roads:
+            if hits:
+                lines = ""
+                for loc, cond, info, mod in hits:
+                    upd = ""
+                    if mod:
+                        try:
+                            upd = " · uppdaterat " + datetime.fromisoformat(
+                                mod.replace("Z", "+00:00")).astimezone(TZ).strftime("%H:%M")
+                        except Exception:
+                            upd = ""
+                    detail = esc(cond)
+                    if info:
+                        detail += f" ({esc(info)})"
+                    lines += f"<p>{esc(loc)}: {detail}{upd}</p>"
+                items += f"<h3>{esc(label)} · väg {esc(road)}</h3>{lines}"
+            else:
+                items += (f"<h3>{esc(label)} · väg {esc(road)}</h3>"
+                          f'<p class="muted">Ingen väglagsbedömning från Trafikverket för den här sträckan.</p>')
+        road_html = f"""
+    <section class="card">
+      <h2>{icon("warn")} Väglag på vägen hit</h2>
+      {items}
+      <p class="muted">Källa: Trafikverket. Bedömningarna gäller större vägar, mindre vägar kan sakna bedömning.</p>
+    </section>"""
 
     # warnings
     warns = []
@@ -543,6 +575,7 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
   </section>
 {warn_html}
 {snow_html}
+{road_html}
 {hist_html}
 {aurora_html}
 {yr_html}
@@ -620,6 +653,78 @@ def get_yr():
 
 
 
+# Road segments on the way to Kittelfjäll: (label, road number, place names
+# that must appear in Trafikverket's LocationText for the segment to count).
+ROAD_SEGMENTS = [
+    ("Luleå–Älvsbyn", "94", ["Luleå", "Antnäs", "Klöverträsk", "Älvsbyn"]),
+    ("Boden–Älvsbyn", "356", ["Boden", "Brännberg", "Vändträsk", "Älvsbyn"]),
+    ("Älvsbyn–Arvidsjaur", "94", ["Älvsbyn", "Korsträsk", "Vistträsk", "Arvidsjaur"]),
+    ("Arvidsjaur–Sorsele", "E45", ["Arvidsjaur", "Slagnäs", "Sorsele"]),
+    ("Sorsele–Storuman", "E45", ["Sorsele", "Blattnicksele", "Storuman"]),
+    ("Storuman–Slussfors", "E12", ["Storuman", "Slussfors"]),
+    ("Slussfors–Dikanäs", "1067", ["Slussfors", "Dikanäs"]),
+    ("Dikanäs–Kittelfjäll", "1088", ["Dikanäs", "Kittelfjäll"]),
+]
+
+
+def get_roads():
+    """Road conditions from Trafikverket for the route to Kittelfjäll.
+
+    Needs TRAFIKVERKET_API_KEY in the environment (GitHub secret).
+    Returns list of (label, road, [(location, condition, info, updated)]).
+    """
+    key = os.environ.get("TRAFIKVERKET_API_KEY")
+    if not key:
+        return None
+    query = f"""<REQUEST>
+  <LOGIN authenticationkey="{key}"/>
+  <QUERY objecttype="RoadCondition" schemaversion="1.2" limit="1000">
+    <FILTER>
+      <OR>
+        <EQ name="Counties" value="24"/>
+        <EQ name="Counties" value="25"/>
+      </OR>
+    </FILTER>
+    <INCLUDE>RoadNumber</INCLUDE>
+    <INCLUDE>LocationText</INCLUDE>
+    <INCLUDE>ConditionText</INCLUDE>
+    <INCLUDE>ConditionInfo</INCLUDE>
+    <INCLUDE>ModifiedTime</INCLUDE>
+  </QUERY>
+</REQUEST>"""
+    req = urllib.request.Request(
+        "https://api.trafikinfo.trafikverket.se/v2/data.json",
+        data=query.encode("utf-8"),
+        headers={"Content-Type": "text/xml"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data["RESPONSE"]["RESULT"][0].get("RoadCondition", [])
+    except Exception as e:
+        print(f"RoadCondition failed: {e}", file=sys.stderr)
+        return None
+    out = []
+    for label, road, places in ROAD_SEGMENTS:
+        hits = []
+        seen = set()
+        for r in rows:
+            if (r.get("RoadNumber") or "").replace(" ", "") != road:
+                continue
+            loc = r.get("LocationText") or ""
+            if not any(p in loc for p in places):
+                continue
+            cond = r.get("ConditionText") or ""
+            info = ", ".join(r.get("ConditionInfo") or [])
+            sig = (loc, cond, info)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            hits.append((loc, cond, info, r.get("ModifiedTime") or ""))
+        out.append((label, road, hits))
+    return out
+
+
 def main():
     station = fetch_json(WC_URL, WC_HEADERS)
     if "temp" not in station or "epoch" not in station:
@@ -630,11 +735,12 @@ def main():
     aurora = get_aurora(cloud_tonight)
     stats = get_stats()
     avalanche = get_avalanche()
+    roads = get_roads()
     cams = fetch_cam_frames()
     now = datetime.now(TZ)
     html = build_html(station, snow, yr, now, hist=hist, aurora=aurora,
                       stats=stats, snow_incoming=snow_incoming, avalanche=avalanche,
-                      cams=cams)
+                      cams=cams, roads=roads)
     HTML_OUT.parent.mkdir(parents=True, exist_ok=True)
     HTML_OUT.write_text(html, encoding="utf-8")
     obs = datetime.fromtimestamp(station["epoch"], tz=timezone.utc).astimezone(TZ)

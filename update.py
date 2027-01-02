@@ -32,7 +32,7 @@ WC_HEADERS = {
 SMHI_URL = ("https://opendata-download-metobs.smhi.se/api/version/latest/"
             "parameter/8/station/155770/period/latest-months/data.json")
 YR_URL = ("https://api.met.no/weatherapi/locationforecast/2.0/compact"
-          "?lat=65.236&lon=15.464")
+          "?lat=65.236&lon=15.464&altitude=622")
 YR_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; KittelfjallVader/1.0; +https://example.org)"}
 
 CAMS = [
@@ -182,16 +182,36 @@ def load_history():
             return []
     return []
 
-def save_history(hist, station):
+def save_history(hist, station, yr_hourly=None):
     cutoff = station["epoch"] - 8*86400
     hist = [h for h in hist if h.get("epoch",0) >= cutoff]
+    # YR forecast bucket for the hour containing the station reading.
+    # The station rain gauge does not register snow, so the calculated
+    # snow depth is built from the YR precipitation forecast instead:
+    # each run stores the forecast for the current hour, later runs in
+    # the same hour overwrite it with a fresher forecast, and once the
+    # hour has passed its last stored forecast is the one that counts.
+    bucket = None
+    for b in (yr_hourly or []):
+        if b["epoch"] <= station["epoch"] < b["epoch"] + 3600:
+            bucket = b
+            break
+    entry = {
+        "epoch": station["epoch"], "temp": station.get("temp"),
+        "wspd": station.get("wspd"), "wspdhi": station.get("wspdhi"),
+        "hum": station.get("hum"), "bar": station.get("bar"),
+        "rain": station.get("rain"),
+    }
+    if bucket is not None:
+        entry["yr_hour"] = bucket["epoch"]
+        entry["yr_precip"] = bucket.get("precip")
+        entry["yr_temp"] = bucket.get("temp")
+        entry["yr_symbol"] = bucket.get("symbol_code") or ""
     if not hist or hist[-1].get("epoch") != station["epoch"]:
-        hist.append({
-            "epoch": station["epoch"], "temp": station.get("temp"),
-            "wspd": station.get("wspd"), "wspdhi": station.get("wspdhi"),
-            "hum": station.get("hum"), "bar": station.get("bar"),
-            "rain": station.get("rain"),
-        })
+        hist.append(entry)
+    elif bucket is not None:
+        # Same station reading as last run: still refresh the YR bucket.
+        hist[-1].update({k: entry[k] for k in entry if k.startswith("yr_")})
     HISTORY.write_text(json.dumps(hist), encoding="utf-8")
     return hist
 
@@ -220,40 +240,68 @@ def svg_chart(points, color, unit, height=110):
             f'</svg>')
 
 def snow_calc(hist, snow):
-    """snow: (cm, date_str, epoch). Returns (calc_cm, new24_cm or None, note)."""
+    """snow: (cm, date_str, epoch).
+
+    Calculated depth = SMHI measurement + YR forecast precipitation
+    since that measurement, converted to snow in cold weather, minus
+    a little compaction. Forecast buckets are stored per hour in the
+    history (see save_history); the last forecast stored for an hour
+    is the one that counts, so no hour is counted twice. The current
+    partial hour counts in proportion to how much of it has passed.
+    """
     if not snow:
         return None
     cm, sdate, sepoch = snow
-    # precipitation increments from cumulative daily rain in history
-    def precip_between(start_epoch, end_epoch):
-        total = 0.0; prev = None; covered = False
-        for hrec in hist:
-            if hrec["epoch"] < start_epoch:
-                prev = hrec; continue
-            if hrec["epoch"] > end_epoch: break
-            covered = True
-            if prev is not None and hrec.get("rain") is not None and prev.get("rain") is not None:
-                d = hrec["rain"] - prev["rain"]
-                if d < 0: d = hrec["rain"]  # daily counter reset
-                temp = hrec.get("temp")
-                if temp is not None and temp < 1 and d > 0:
-                    factor = 1.0 + min(0.5, max(0.0, -temp/10*0.5)) if temp < 0 else 1.0
-                    total += d * factor  # cm of snow
-            prev = hrec
-        return total, covered
+    buckets = {}
+    for hrec in hist:
+        hour = hrec.get("yr_hour")
+        if hour is not None and hrec.get("yr_precip") is not None:
+            buckets[hour] = hrec  # later runs overwrite: freshest forecast
     now_epoch = hist[-1]["epoch"] if hist else sepoch
-    added, covered = precip_between(sepoch, now_epoch)
-    # small compaction/thaw reduction: 0.5 cm/day since SMHI measurement, max 3 cm
-    days = max(0.0, (now_epoch - sepoch)/86400)
-    full_cover = hist and hist[0]["epoch"] <= sepoch + 3600
-    calc = cm + added - (min(3.0, 0.5*days) if full_cover else 0) if covered else cm
-    new24, cov24 = precip_between(now_epoch-86400, now_epoch)
-    hist_start = hist[0]["epoch"] if hist else None
+
+    def snow_cm(rec, fraction):
+        precip = rec.get("yr_precip") or 0
+        temp = rec.get("yr_temp")
+        symbol = rec.get("yr_symbol") or ""
+        if precip <= 0 or fraction <= 0:
+            return 0.0
+        if not ((temp is not None and temp < 1) or "snow" in symbol):
+            return 0.0  # forecast as rain, not snow
+        factor = 1.0
+        if temp is not None and temp < 0:
+            factor = 1.0 + min(0.5, -temp / 10 * 0.5)
+        return precip * fraction * factor  # mm -> cm of snow
+
+    def added_between(start_epoch, end_epoch):
+        total = 0.0
+        for hour, rec in buckets.items():
+            if hour + 3600 <= start_epoch or hour > end_epoch:
+                continue
+            # Fraction of this forecast hour inside [start, end].
+            lo = max(hour, start_epoch)
+            hi = min(hour + 3600, end_epoch)
+            if hi > lo:
+                total += snow_cm(rec, (hi - lo) / 3600)
+        return total
+
+    first_bucket = min(buckets) if buckets else None
+    covered = first_bucket is not None and first_bucket <= now_epoch
+    # Full cover means forecast buckets reach back to the SMHI reading.
+    full = bool(covered and first_bucket <= sepoch + 3600)
+    added = added_between(sepoch, now_epoch) if covered else 0.0
+    # Compaction 0.5 cm/day, max 3 cm, only over the covered period:
+    # before forecast coverage starts, unknown snowfall offsets it.
+    cover_start = max(sepoch, first_bucket) if covered else now_epoch
+    days = max(0.0, (now_epoch - cover_start) / 86400)
+    calc = cm + added - min(3.0, 0.5 * days) if covered else cm
+    new24 = None
+    if covered and first_bucket <= now_epoch - 23 * 3600:
+        new24 = added_between(now_epoch - 86400, now_epoch)
     return {
         "calc": max(0.0, calc), "added": added, "covered": covered,
-        "new24": new24 if (hist_start and hist_start <= now_epoch-80000) else None,
-        "hist_start": hist_start,
-        "full": bool(hist and hist[0]["epoch"] <= sepoch + 3600),
+        "new24": new24, "full": full,
+        "first_bucket": first_bucket,
+        "stale_days": max(0.0, (now_epoch - sepoch) / 86400),
     }
 
 def get_aurora(yr_cloud):
@@ -315,15 +363,24 @@ def build_html(station, snow, yr, now, hist=None, aurora=None, stats=None, snow_
         if calc:
             new24 = (f"<p>Beräknad nysnö senaste dygnet: ca {fmt(calc['new24'],0)} cm.</p>"
                      if calc["new24"] is not None else "")
-            note = ("" if calc.get("full") else
-                    "<p class=\"muted\">Beräkningen startar nu och fylls på när stationen mäter nederbörd.</p>")
+            if calc.get("full"):
+                note = ""
+            elif calc.get("first_bucket"):
+                fb = datetime.fromtimestamp(calc["first_bucket"], tz=timezone.utc).astimezone(TZ)
+                fb_str = f"{fb.day} {MONTHS[fb.month-1]} kl. {fb.strftime('%H:%M')}"
+                note = (f"<p class=\"muted\">Beräkningen bygger på YR-prognos från och med {fb_str}. "
+                        "Snö som fallit före det ingår inte, så värdet kan underskatta "
+                        "tills SMHI mäter igen.</p>")
+            else:
+                note = ("<p class=\"muted\">Beräkningen startar nu och fylls på "
+                        "med YR:s nederbördsprognos.</p>")
             calc_html = f"""
       <div class="grid" style="margin-top:10px">
         <div><div class="label">Uppmätt · SMHI {sdate}</div><div class="value">{cm:.0f} cm</div></div>
         <div><div class="label">Beräknat nu</div><div class="value">ca {calc['calc']:.0f} cm</div></div>
       </div>
       {new24}{note}
-      <p class="muted">Beräknat värde: SMHI-mätningen plus stationens nederbörd sedan dess som fallit som snö, minus lite packning. Uppskattning, inte mätning. SMHI station Kittelfjäll D mäter en gång per dygn.</p>"""
+      <p class="muted">Beräknat värde: SMHI-mätningen plus YR:s nederbördsprognos sedan dess, omvandlad till snö vid kyla, minus lite packning. Prognosbaserad uppskattning, inte mätning. SMHI station Kittelfjäll D mäter en gång per dygn.</p>"""
         snow_inner = calc_html
     else:
         snow_inner = '<p class="muted">Snödjup saknas just nu.</p>'
@@ -619,13 +676,26 @@ def get_yr():
     try:
         d = fetch_json(YR_URL, YR_HEADERS)
         rows = []
+        hourly = []
         now = datetime.now(timezone.utc)
         for ts in d["properties"]["timeseries"]:
             t = datetime.fromisoformat(ts["time"].replace("Z", "+00:00"))
-            if t < now:
+            if t + timedelta(hours=1) <= now:
                 continue
             det = ts["data"]["instant"]["details"]
-            nxt = ts["data"].get("next_1_hours") or ts["data"].get("next_6_hours") or {}
+            nxt1 = ts["data"].get("next_1_hours") or {}
+            if nxt1:
+                # Forecast bucket for the hour starting at t, used for
+                # the calculated snow depth (see save_history).
+                hourly.append({
+                    "epoch": t.timestamp(),
+                    "precip": (nxt1.get("details") or {}).get("precipitation_amount", 0),
+                    "temp": det.get("air_temperature"),
+                    "symbol_code": (nxt1.get("summary") or {}).get("symbol_code") or "",
+                })
+            if t < now:
+                continue
+            nxt = nxt1 or ts["data"].get("next_6_hours") or {}
             rows.append({
                 "cloud": det.get("cloud_area_fraction"),
                 "epoch": t.timestamp(),
@@ -646,10 +716,10 @@ def get_yr():
                        or datetime.fromtimestamp(r["epoch"], tz=timezone.utc).astimezone(TZ).hour <= 3)]
         cloud_tonight = sum(clouds)/len(clouds) if clouds else None
         snow_incoming = any("snow" in r["symbol_code"] and (r["precip"] or 0) >= 0.5 for r in rows[:24])
-        return picked, cloud_tonight, snow_incoming
+        return picked, cloud_tonight, snow_incoming, hourly
     except Exception as e:
         print(f"YR failed: {e}", file=sys.stderr)
-        return None, None, False
+        return None, None, False, []
 
 
 
@@ -748,8 +818,8 @@ def main():
     if "temp" not in station or "epoch" not in station:
         raise RuntimeError(f"Unexpected station payload: {station}")
     snow = get_snow()
-    yr, cloud_tonight, snow_incoming = get_yr()
-    hist = save_history(load_history(), station)
+    yr, cloud_tonight, snow_incoming, yr_hourly = get_yr()
+    hist = save_history(load_history(), station, yr_hourly)
     aurora = get_aurora(cloud_tonight)
     stats = get_stats()
     avalanche = get_avalanche()
